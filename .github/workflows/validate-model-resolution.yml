@@ -1,0 +1,104 @@
+name: Validate germ-cell model resolution
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Exact DeepSig PR commit to validate
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  models:
+    name: ${{ matrix.os }} / R ${{ matrix.r }} / ${{ matrix.mode }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-22.04, r: '4.1', mode: unit}
+          - {os: ubuntu-24.04, r: '4.4', mode: unit}
+          - {os: ubuntu-24.04, r: release, mode: unit}
+          - {os: macos-15-intel, r: '4.4', mode: unit}
+          - {os: macos-15-intel, r: release, mode: unit}
+          - {os: ubuntu-24.04, r: '4.4', mode: tensorflow}
+    env:
+      GITHUB_PAT: ${{ secrets.GITHUB_TOKEN }}
+      TF_NUM_INTRAOP_THREADS: 1
+      TF_NUM_INTEROP_THREADS: 1
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.revision }}
+      - uses: actions/checkout@v6
+        with:
+          ref: 63a9077a93c265dc5ffa6c4e5c75a8030f12ef79
+          path: baseline
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: ${{ matrix.r }}
+          use-public-rspm: true
+      - name: Install GSL
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y libgsl-dev
+          else
+            brew list gsl || brew install gsl
+            gsl_prefix="$(brew --prefix gsl)"
+            printf 'CPPFLAGS += -I%s/include\nLDFLAGS += -L%s/lib\n' "$gsl_prefix" "$gsl_prefix" > "$RUNNER_TEMP/DeepSig-Makevars"
+            echo "R_MAKEVARS_USER=$RUNNER_TEMP/DeepSig-Makevars" >> "$GITHUB_ENV"
+          fi
+      - uses: r-lib/actions/setup-r-dependencies@v2
+        with:
+          dependencies: '"hard"'
+          extra-packages: any::testthat, any::withr, any::knitr
+      - uses: actions/setup-python@v6
+        if: matrix.mode == 'tensorflow'
+        with:
+          python-version: '3.11'
+      - name: Install TensorFlow
+        if: matrix.mode == 'tensorflow'
+        run: python -m pip install tensorflow==2.16.2 pandas
+      - name: Install the compiled package
+        run: R CMD INSTALL .
+      - name: Verify exact source revision and run tests
+        shell: Rscript {0}
+        env:
+          EXPECTED_REVISION: ${{ inputs.revision }}
+          DEEPSIG_TEST_INFERENCE: ${{ matrix.mode == 'tensorflow' && 'true' || 'false' }}
+          DEEPSIG_TEST_MODEL_PATH: ${{ github.workspace }}/inst/extdata/dlsig/v1.0
+        run: |
+          stopifnot(system2('git', c('rev-parse', 'HEAD'), stdout=TRUE) == Sys.getenv('EXPECTED_REVISION'))
+          if (Sys.getenv('DEEPSIG_TEST_INFERENCE') == 'true') Sys.setenv(RETICULATE_PYTHON=Sys.which('python'))
+          library(DeepSig)
+          results = as.data.frame(testthat::test_dir('tests/testthat', package='DeepSig', load_package='installed', reporter='summary', stop_on_failure=TRUE))
+          saveRDS(results, 'fixed-results.rds')
+          expected = if (Sys.getenv('DEEPSIG_TEST_INFERENCE') == 'true') 75 else 70
+          stopifnot(sum(results$passed) == expected, !any(results$error), sum(results$failed) == 0)
+          cat('CONFIRMED_FIXED_ASSERTIONS=', expected, '\n')
+          sessionInfo()
+      - name: Install original package separately
+        shell: bash
+        run: |
+          mkdir baseline-lib
+          R CMD INSTALL --library=baseline-lib baseline
+      - name: Confirm regressions on original package
+        shell: Rscript {0}
+        env:
+          DEEPSIG_TEST_INFERENCE: 'false'
+        run: |
+          .libPaths(c(normalizePath('baseline-lib'), .libPaths()))
+          library(DeepSig)
+          stopifnot(any(grepl('germ_cell', deparse(body(oncoTree)), fixed=TRUE)))
+          results = as.data.frame(testthat::test_dir('tests/testthat', package='DeepSig', load_package='installed', reporter='summary', stop_on_failure=FALSE))
+          saveRDS(results, 'baseline-results.rds')
+          stopifnot(sum(results$error) == 4, sum(results$failed) == 0, sum(results$passed) == 5, sum(results$skipped) == 1)
+          cat('CONFIRMED_ORIGINAL_REGRESSION_ERRORS=4\n')
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: model-results-${{ matrix.os }}-${{ matrix.r }}-${{ matrix.mode }}
+          path: '*-results.rds'
