@@ -35,6 +35,7 @@ jobs:
         with:
           ref: e172d9c21693323d85e12eb226dc6831fc424042
           path: combined
+          fetch-depth: 0
       - uses: actions/checkout@v6
         with:
           ref: f6eed3d8881d178b162e91c5c0c0faf8f9a06787
